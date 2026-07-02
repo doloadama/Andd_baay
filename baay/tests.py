@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
@@ -12,11 +13,14 @@ from baay.models import (
     Ferme,
     Localite,
     MembreFerme,
+    MouvementStock,
     Pays,
     ProduitAgricole,
     Projet,
+    ProjetProduit,
     Message,
     ParticipationConversation,
+    StockRecolte,
     Tache,
 )
 from baay.permissions import (
@@ -25,6 +29,7 @@ from baay.permissions import (
     role_dans_ferme,
     roles_assignables_par,
 )
+from baay.services.inventory_service import ajuster_stock_recolte, synchroniser_recoltes_projet
 
 
 def _create_user(username, email='', password='pass12345'):
@@ -783,7 +788,30 @@ class InventaireTests(TestCase):
     def setUp(self):
         self.owner = _create_user('owner_inv', 'owner_inv@x.test')
         self.ferme = Ferme.objects.create(nom='Ferme Inv', proprietaire=self.owner.profile)
+        self.pays = Pays.objects.create(nom='Sénégal', code_iso='SN')
+        self.localite = Localite.objects.create(nom='Thiès', pays=self.pays)
         self.produit = ProduitAgricole.objects.create(nom='Maïs')
+
+    def _creer_projet_recolte(self, rendement=Decimal('1000.00')):
+        date_lancement = timezone.localdate() - timedelta(days=90)
+        projet = Projet.objects.create(
+            nom='Projet Récolte',
+            ferme=self.ferme,
+            utilisateur=self.owner.profile,
+            localite=self.localite,
+            superficie=Decimal('1.50'),
+            date_lancement=date_lancement,
+            date_fin=date_lancement + timedelta(days=60),
+            statut='fini',
+        )
+        projet_produit = ProjetProduit.objects.create(
+            projet=projet,
+            produit=self.produit,
+            superficie_allouee=Decimal('1.50'),
+            rendement_final=rendement,
+            date_recolte_effective=timezone.localdate(),
+        )
+        return projet, projet_produit
 
     def test_stock_intrant_creation(self):
         from baay.models import StockIntrant
@@ -869,6 +897,39 @@ class InventaireTests(TestCase):
         stock.refresh_from_db()
         self.assertEqual(stock.quantite, Decimal('40.00'))
         self.assertEqual(MouvementStock.objects.filter(stock_intrant=stock).count(), 1)
+
+    def test_synchroniser_recolte_preserve_les_sorties_de_stock(self):
+        projet, _ = self._creer_projet_recolte()
+        synchroniser_recoltes_projet(projet, self.owner.profile)
+        stock = StockRecolte.objects.get(projet=projet, produit=self.produit)
+
+        ajuster_stock_recolte(str(stock.id), Decimal('-200.00'), 'Vente marché', self.owner.profile)
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantite, Decimal('800.00'))
+
+        synchroniser_recoltes_projet(projet, self.owner.profile)
+
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantite, Decimal('800.00'))
+        self.assertEqual(MouvementStock.objects.filter(stock_recolte=stock).count(), 2)
+
+    def test_synchroniser_recolte_applique_seulement_l_ecart_de_rendement(self):
+        projet, projet_produit = self._creer_projet_recolte()
+        synchroniser_recoltes_projet(projet, self.owner.profile)
+        stock = StockRecolte.objects.get(projet=projet, produit=self.produit)
+        ajuster_stock_recolte(str(stock.id), Decimal('-200.00'), 'Vente marché', self.owner.profile)
+
+        projet_produit.rendement_final = Decimal('1200.00')
+        projet_produit.save(update_fields=['rendement_final'])
+        synchroniser_recoltes_projet(projet, self.owner.profile)
+
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantite, Decimal('1000.00'))
+        mouvements_sync = MouvementStock.objects.filter(
+            stock_recolte=stock,
+            raison__startswith='Récolte du projet',
+        )
+        self.assertEqual(mouvements_sync.count(), 2)
 
     def test_url_inventaire_existe(self):
         url = reverse('liste_inventaire', args=[self.ferme.id])
