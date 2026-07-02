@@ -22,11 +22,46 @@ from baay.models import (
 )
 
 
+_RAISON_RECOLTE_PROJET_PREFIX = "Récolte du projet"
+
+
 def _normaliser_nom(nom: str) -> str:
     """Normalise un nom d'intrant pour le matching fuzzy."""
     import unicodedata
     nettoye = unicodedata.normalize('NFKD', nom).encode('ASCII', 'ignore').decode('ASCII')
     return nettoye.lower().strip()
+
+
+def _raison_recolte_projet(projet) -> str:
+    return f"{_RAISON_RECOLTE_PROJET_PREFIX} « {projet.nom} »"
+
+
+def _cumuls_recoltes_synchronisees(stock_ids: list[str]) -> dict[str, Decimal]:
+    """
+    Calcule, par stock, la quantité nette déjà posée par la synchronisation projet.
+
+    Le solde courant du stock peut ensuite avoir été modifié par des ventes ou
+    ajustements manuels ; la source fiable pour l'idempotence est donc l'historique
+    des mouvements créés par cette synchronisation.
+    """
+    if not stock_ids:
+        return {}
+
+    cumuls: dict[str, Decimal] = {}
+    mouvements = (
+        MouvementStock.objects.filter(
+            stock_recolte_id__in=stock_ids,
+            raison__startswith=_RAISON_RECOLTE_PROJET_PREFIX,
+        )
+        .values("stock_recolte_id", "type")
+        .annotate(total=Sum("quantite"))
+    )
+    for mouvement in mouvements:
+        stock_id = str(mouvement["stock_recolte_id"])
+        total = mouvement["total"] or Decimal("0.00")
+        signe = Decimal("1") if mouvement["type"] == MouvementStock.TYPE_ENTREE else Decimal("-1")
+        cumuls[stock_id] = cumuls.get(stock_id, Decimal("0.00")) + (signe * total)
+    return cumuls
 
 
 @transaction.atomic
@@ -109,35 +144,57 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
     :param utilisateur: Profile auteur de l'opération (optionnel).
     :return: liste des StockRecolte créés ou mis à jour.
     """
+    projet = (
+        type(projet)
+        .objects.select_for_update()
+        .select_related("ferme")
+        .get(pk=projet.pk)
+    )
     ferme = projet.ferme
     resultats: list[StockRecolte] = []
+    projet_produits = list(projet.projet_produits.select_related("produit").all())
+    produit_ids = [pp.produit_id for pp in projet_produits]
+    stocks_existants = (
+        StockRecolte.objects.select_for_update()
+        .filter(ferme=ferme, projet=projet, produit_id__in=produit_ids)
+        .order_by("date_creation")
+    )
+    stocks_par_produit = {}
+    for stock in stocks_existants:
+        stocks_par_produit.setdefault(stock.produit_id, stock)
 
-    for pp in projet.projet_produits.select_related("produit").all():
+    cumuls_synchronises = _cumuls_recoltes_synchronisees(
+        [str(stock.id) for stock in stocks_par_produit.values()]
+    )
+
+    for pp in projet_produits:
         rendement = pp.rendement_final
         if rendement is None or rendement <= 0:
             continue
 
         date_recolte = pp.date_recolte_effective or timezone.localdate()
-        stock, cree = StockRecolte.objects.get_or_create(
-            ferme=ferme,
-            projet=projet,
-            produit=pp.produit,
-            defaults={
-                "quantite": Decimal("0.00"),
-                "unite": StockRecolte.UNITE_KG,
-                "date_recolte": date_recolte,
-            },
-        )
+        stock = stocks_par_produit.get(pp.produit_id)
+        if stock is None:
+            stock = StockRecolte.objects.create(
+                ferme=ferme,
+                projet=projet,
+                produit=pp.produit,
+                quantite=Decimal("0.00"),
+                unite=StockRecolte.UNITE_KG,
+                date_recolte=date_recolte,
+            )
+            stocks_par_produit[pp.produit_id] = stock
 
-        delta = Decimal(rendement) - stock.quantite
-        if delta == 0 and not cree:
+        quantite_deja_synchronisee = cumuls_synchronises.get(str(stock.id), Decimal("0.00"))
+        delta = Decimal(rendement) - quantite_deja_synchronisee
+        if delta == 0:
             if stock.date_recolte != date_recolte:
                 stock.date_recolte = date_recolte
                 stock.save(update_fields=["date_recolte", "date_modification"])
             resultats.append(stock)
             continue
 
-        stock.quantite = Decimal(rendement)
+        stock.quantite = max(Decimal("0.00"), stock.quantite + delta)
         stock.date_recolte = date_recolte
         stock.save(update_fields=["quantite", "date_recolte", "date_modification"])
 
@@ -147,7 +204,7 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
                 type=MouvementStock.TYPE_ENTREE if delta > 0 else MouvementStock.TYPE_SORTIE,
                 stock_recolte=stock,
                 quantite=abs(delta),
-                raison=f"Récolte du projet « {projet.nom} »",
+                raison=_raison_recolte_projet(projet),
                 utilisateur=utilisateur,
             )
 
