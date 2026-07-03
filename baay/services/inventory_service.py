@@ -6,10 +6,11 @@ avec les investissements de type 'intrant'.
 """
 
 from decimal import Decimal
+import unicodedata
 from typing import Optional
 
 from django.db import transaction
-from django.db.models import Sum, F, DecimalField
+from django.db.models import Case, DecimalField, F, Sum, When
 from django.utils import timezone
 
 from baay.models import (
@@ -17,6 +18,7 @@ from baay.models import (
     Investissement,
     MouvementStock,
     Profile,
+    Projet,
     StockIntrant,
     StockRecolte,
 )
@@ -24,7 +26,6 @@ from baay.models import (
 
 def _normaliser_nom(nom: str) -> str:
     """Normalise un nom d'intrant pour le matching fuzzy."""
-    import unicodedata
     nettoye = unicodedata.normalize('NFKD', nom).encode('ASCII', 'ignore').decode('ASCII')
     return nettoye.lower().strip()
 
@@ -109,16 +110,22 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
     :param utilisateur: Profile auteur de l'opération (optionnel).
     :return: liste des StockRecolte créés ou mis à jour.
     """
+    projet = (
+        Projet.objects.select_for_update()
+        .select_related("ferme")
+        .prefetch_related("projet_produits__produit")
+        .get(pk=projet.pk)
+    )
     ferme = projet.ferme
     resultats: list[StockRecolte] = []
 
-    for pp in projet.projet_produits.select_related("produit").all():
+    for pp in projet.projet_produits.all():
         rendement = pp.rendement_final
         if rendement is None or rendement <= 0:
             continue
 
         date_recolte = pp.date_recolte_effective or timezone.localdate()
-        stock, cree = StockRecolte.objects.get_or_create(
+        stock, cree = StockRecolte.objects.select_for_update().get_or_create(
             ferme=ferme,
             projet=projet,
             produit=pp.produit,
@@ -172,8 +179,6 @@ def volume_total_recoltes(ferme: Ferme) -> Decimal:
     """
     Retourne la somme totale des quantités de récoltes (en kg, conversion approximative).
     """
-    from django.db.models import Case, Value, When
-
     total = StockRecolte.objects.filter(ferme=ferme).aggregate(
         total=Sum(
             Case(

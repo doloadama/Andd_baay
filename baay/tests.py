@@ -2,6 +2,7 @@ from decimal import Decimal
 
 from django.contrib.auth.models import User
 from django.core import mail
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -12,11 +13,13 @@ from baay.models import (
     Ferme,
     Localite,
     MembreFerme,
+    MouvementStock,
     Pays,
     ProduitAgricole,
     Projet,
     Message,
     ParticipationConversation,
+    StockRecolte,
     Tache,
 )
 from baay.permissions import (
@@ -25,6 +28,7 @@ from baay.permissions import (
     role_dans_ferme,
     roles_assignables_par,
 )
+from baay.services.inventory_service import synchroniser_recoltes_projet
 
 
 def _create_user(username, email='', password='pass12345'):
@@ -783,6 +787,7 @@ class InventaireTests(TestCase):
     def setUp(self):
         self.owner = _create_user('owner_inv', 'owner_inv@x.test')
         self.ferme = Ferme.objects.create(nom='Ferme Inv', proprietaire=self.owner.profile)
+        self.localite = Localite.objects.create(nom='Thiès Inv')
         self.produit = ProduitAgricole.objects.create(nom='Maïs')
 
     def test_stock_intrant_creation(self):
@@ -855,6 +860,62 @@ class InventaireTests(TestCase):
         )
         total = volume_total_recoltes(self.ferme)
         self.assertEqual(total, Decimal('2000.00'))
+
+    def test_synchroniser_recoltes_projet_idempotent(self):
+        projet = Projet.objects.create(
+            nom='Campagne Inv',
+            ferme=self.ferme,
+            utilisateur=self.owner.profile,
+            localite=self.localite,
+            superficie=Decimal('1.00'),
+            date_lancement=timezone.localdate(),
+        )
+        projet.projet_produits.create(
+            produit=self.produit,
+            rendement_final=Decimal('150.00'),
+            date_recolte_effective=timezone.localdate(),
+        )
+
+        synchroniser_recoltes_projet(projet, utilisateur=self.owner.profile)
+        synchroniser_recoltes_projet(projet, utilisateur=self.owner.profile)
+
+        stocks = StockRecolte.objects.filter(
+            ferme=self.ferme,
+            projet=projet,
+            produit=self.produit,
+        )
+        self.assertEqual(stocks.count(), 1)
+        self.assertEqual(stocks.get().quantite, Decimal('150.00'))
+        self.assertEqual(MouvementStock.objects.filter(stock_recolte=stocks.get()).count(), 1)
+
+    def test_stock_recolte_unique_par_projet_produit(self):
+        projet = Projet.objects.create(
+            nom='Campagne Unique',
+            ferme=self.ferme,
+            utilisateur=self.owner.profile,
+            localite=self.localite,
+            superficie=Decimal('1.00'),
+            date_lancement=timezone.localdate(),
+        )
+        StockRecolte.objects.create(
+            ferme=self.ferme,
+            projet=projet,
+            produit=self.produit,
+            quantite=Decimal('100.00'),
+            unite=StockRecolte.UNITE_KG,
+            date_recolte=timezone.localdate(),
+        )
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                StockRecolte.objects.create(
+                    ferme=self.ferme,
+                    projet=projet,
+                    produit=self.produit,
+                    quantite=Decimal('100.00'),
+                    unite=StockRecolte.UNITE_KG,
+                    date_recolte=timezone.localdate(),
+                )
 
     def test_ajuster_stock_intrant(self):
         from baay.models import StockIntrant, MouvementStock

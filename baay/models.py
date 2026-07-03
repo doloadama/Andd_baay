@@ -2759,6 +2759,13 @@ class StockRecolte(models.Model):
 
     class Meta:
         ordering = ['-date_recolte', '-date_creation']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['ferme', 'projet', 'produit'],
+                condition=Q(projet__isnull=False),
+                name='uniq_stock_recolte_par_projet_produit',
+            ),
+        ]
         verbose_name = "Stock de récolte"
         verbose_name_plural = "Stocks de récoltes"
 
