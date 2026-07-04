@@ -1,4 +1,3 @@
-{% load custom_filters %}
 {# Carte Bento: Budget et finances #}
 <div class="bento-card__header">
     <h3 class="bento-card__title">
@@ -118,17 +117,15 @@
     </div>
 
     {% if projets_count > 0 and budget_total > 0 %}
-    {% with pct=depenses_total|div:budget_total|mul:100 %}
     <div class="progress mb-2" style="height: 6px;">
-        {% if pct > 100 %}
+        {% if taux_utilisation_total > 100 %}
         <div class="progress-bar bg-danger" role="progressbar" style="width: 100%"></div>
-        {% elif pct > 75 %}
-        <div class="progress-bar bg-warning" role="progressbar" style="width: {{ pct|floatformat:0 }}%"></div>
+        {% elif taux_utilisation_total > 75 %}
+        <div class="progress-bar bg-warning" role="progressbar" style="width: {{ taux_utilisation_total|floatformat:0 }}%"></div>
         {% else %}
-        <div class="progress-bar bg-success" role="progressbar" style="width: {{ pct|floatformat:0 }}%"></div>
+        <div class="progress-bar bg-success" role="progressbar" style="width: {{ taux_utilisation_total|floatformat:0 }}%"></div>
         {% endif %}
     </div>
-    {% endwith %}
     <div class="text-center">
         <small class="text-muted">
             {{ projets_count }} projet{{ projets_count|pluralize }} au total

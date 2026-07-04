@@ -318,6 +318,7 @@ def bento_card_budget(request: HttpRequest, projet_id: str = None) -> HttpRespon
             'budget_total': total_budget,
             'depenses_total': total_depenses,
             'restant_total': max(0, total_budget - total_depenses),
+            'taux_utilisation_total': (total_depenses / total_budget * 100) if total_budget else 0,
         }
     
     return render(request, 'dashboard/bento_cards/_card_budget.html', context)
