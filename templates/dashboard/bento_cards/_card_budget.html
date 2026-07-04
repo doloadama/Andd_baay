@@ -148,7 +148,7 @@
     </a>
     {% if mode == 'projet' %}
     <button class="btn btn-sm btn-link p-0"
-            hx-get="{% url 'bento_card_budget' %}"
+            hx-get="{% url 'dashboard:bento_card_budget' %}"
             hx-target=".bento-card--budget"
             hx-swap="innerHTML"
             style="font-size: 0.75rem;">
