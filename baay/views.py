@@ -1605,9 +1605,7 @@ def dashboard(request):
             utilisateur.onboarding_completed = True
             utilisateur.save(update_fields=['onboarding_completed'])
         else:
-            has_any_ferme = Ferme.objects.filter(
-                Q(proprietaire=utilisateur) | Q(membres__utilisateur=utilisateur)
-            ).exists()
+            has_any_ferme = fermes_accessibles_qs(utilisateur).exists()
             owns_ferme = Ferme.objects.filter(proprietaire=utilisateur).exists()
             if not has_any_ferme:
                 return redirect('onboarding')
@@ -1619,7 +1617,11 @@ def dashboard(request):
     # un dashboard adapté à son rôle le plus élevé parmi ses adhésions.
     est_proprietaire = Ferme.objects.filter(proprietaire=utilisateur).exists()
     if not est_proprietaire:
-        memberships = MembreFerme.objects.filter(utilisateur=utilisateur).select_related('ferme')
+        memberships = MembreFerme.objects.filter(
+            utilisateur=utilisateur,
+        ).filter(
+            Q(date_expiration__isnull=True) | Q(date_expiration__gt=timezone.now())
+        ).select_related('ferme')
         roles = {m.role for m in memberships}
         if not roles:
             # Aucun rôle : page neutre via le dashboard global standard
@@ -1633,9 +1635,7 @@ def dashboard(request):
 
     # --- Base querysets ---
     user_fermes = (
-        Ferme.objects.filter(
-            Q(proprietaire=utilisateur) | Q(membres__utilisateur=utilisateur)
-        )
+        fermes_accessibles_qs(utilisateur)
         .distinct()
         .select_related('proprietaire__user', 'localite', 'pays')
         .prefetch_related(
@@ -3513,7 +3513,10 @@ def _dashboard_technicien(request, utilisateur, memberships):
 def _dashboard_ouvrier(request, utilisateur, memberships):
     """Dashboard ouvrier : uniquement ses tâches."""
     today_d = timezone.now().date()
-    taches = Tache.objects.filter(assigne_a=utilisateur).select_related(
+    taches = Tache.objects.filter(
+        assigne_a=utilisateur,
+        ferme__in=fermes_accessibles_qs(utilisateur),
+    ).select_related(
         'ferme',
         'ferme__proprietaire__user',
         'ferme__localite',

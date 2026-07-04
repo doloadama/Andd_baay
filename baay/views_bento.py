@@ -8,12 +8,32 @@ from typing import Any
 
 from django.contrib.auth.decorators import login_required
 from django.http import HttpRequest, HttpResponse, JsonResponse
-from django.shortcuts import get_object_or_404, render
+from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_http_methods
 
-from baay.models import Ferme, HistoriqueSol, IncidentRapporte, Projet, RecommandationFertilisation
-from baay.permissions import fermes_accessibles_qs, projets_accessibles_qs
-from baay.services import get_weather_data, calculer_kpis_financiers_projet
+from baay.models import (
+    Ferme,
+    HistoriqueSol,
+    IncidentRapporte,
+    Projet,
+    RecommandationFertilisation,
+    Tache,
+)
+from baay.permissions import (
+    ROLE_OUVRIER,
+    fermes_accessibles_qs,
+    peut_voir_investissements,
+    peut_voir_kpi_roi_projet,
+    projets_accessibles_qs,
+    projets_avec_vue_depenses_qs,
+    role_dans_ferme,
+)
+from baay.services import (
+    calculer_kpis_financiers_par_projet,
+    calculer_kpis_financiers_projet,
+    get_weather_data,
+)
 from baay.services.fertilisation_service import obtenir_derniere_recommandation
 from baay.services.rag_service import RAGService
 
@@ -31,9 +51,6 @@ def bento_dashboard(request: HttpRequest) -> HttpResponse:
     Les ouvriers sans rôle supérieur sont automatiquement redirigés vers Baay Simple,
     sauf s'ils ont explicitement demandé la vue complète.
     """
-    from django.shortcuts import redirect as dj_redirect
-    from baay.permissions import role_dans_ferme, ROLE_OUVRIER
-
     profile = request.user.profile
     fermes_qs = fermes_accessibles_qs(profile)
 
@@ -65,7 +82,7 @@ def bento_dashboard(request: HttpRequest) -> HttpResponse:
             if r:
                 tous_roles.add(r)
         if tous_roles and tous_roles.issubset({ROLE_OUVRIER}):
-            return dj_redirect('dashboard:bento_dashboard_simple')
+            return redirect('dashboard:bento_dashboard_simple')
 
     context = {
         'fermes': fermes_qs,
@@ -133,15 +150,12 @@ def tache_terminer_simple(request: HttpRequest, tache_id: str) -> HttpResponse:
     Endpoint HTMX one-tap : marque une tâche comme terminée.
     Accessible uniquement à l'assigné de la tâche.
     """
-    from baay.models import Tache
-    from django.utils import timezone as tz
-
     profile = request.user.profile
     tache = get_object_or_404(Tache, pk=tache_id, assigne_a=profile)
 
     if tache.statut not in ('terminee', 'annulee'):
         tache.statut = 'terminee'
-        tache.date_terminee = tz.now()
+        tache.date_terminee = timezone.now()
         tache.save(update_fields=['statut', 'date_terminee', 'date_modification'])
 
     # Renvoie le fragment de la carte mise à jour
@@ -229,25 +243,9 @@ def bento_card_projets(request: HttpRequest) -> HttpResponse:
 @require_GET
 def bento_projet_detail_card(request: HttpRequest, projet_id: str) -> HttpResponse:
     """
-    Détail d'un projet pour affichage dans carte Bento.
-    HTMX: clic sur projet met à jour carte budget/voisine.
+    HTMX: clic sur projet met à jour la carte budget avec ce projet.
     """
-    profile = request.user.profile
-    projets_qs = projets_accessibles_qs(profile)
-    projet = get_object_or_404(projets_qs, pk=projet_id)
-    
-    # KPIs financiers
-    kpis = calculer_kpis_financiers_projet(projet.id)
-    
-    context = {
-        'projet': projet,
-        'kpis': kpis,
-    }
-    
-    # Déclencher mise à jour carte budget
-    response = render(request, 'dashboard/partials/_projet_detail_for_card.html', context)
-    response['HX-Trigger-After-Settle'] = f'{{"update-budget": {{"projet_id": "{projet_id}"}}}}'
-    return response
+    return bento_card_budget(request, projet_id=projet_id)
 
 
 # =============================================================================
@@ -265,8 +263,7 @@ def bento_card_budget(request: HttpRequest, projet_id: str = None) -> HttpRespon
     profile = request.user.profile
     fermes_qs = fermes_accessibles_qs(profile)
     projets_qs = projets_accessibles_qs(profile).filter(ferme__in=fermes_qs)
-    
-    # Calculs financiers
+
     total_budget = 0
     total_depenses = 0
     projets_avec_budget = 0
@@ -274,6 +271,12 @@ def bento_card_budget(request: HttpRequest, projet_id: str = None) -> HttpRespon
     if projet_id:
         # Vue projet spécifique
         projet = get_object_or_404(projets_qs, pk=projet_id)
+        if not peut_voir_investissements(profile, projet.ferme):
+            return render(request, 'dashboard/bento_cards/_card_budget.html', {
+                'mode': 'locked',
+                'projet': projet,
+            })
+
         kpis = calculer_kpis_financiers_projet(projet.id)
         total_budget = projet.budget_alloue or 0
         total_depenses = kpis['total_couts']
@@ -285,10 +288,16 @@ def bento_card_budget(request: HttpRequest, projet_id: str = None) -> HttpRespon
             'budget_alloue': total_budget,
             'depenses': total_depenses,
             'restant': max(0, total_budget - total_depenses),
-            'roi_pct': kpis.get('roi_pct'),
+            'roi_pct': kpis.get('roi_pct') if peut_voir_kpi_roi_projet(profile, projet) else None,
             'taux_utilisation': (total_depenses / total_budget * 100) if total_budget else 0,
         }
     else:
+        projets_qs = projets_avec_vue_depenses_qs(profile).filter(ferme__in=fermes_qs)
+        if not projets_qs.exists():
+            return render(request, 'dashboard/bento_cards/_card_budget.html', {
+                'mode': 'locked',
+            })
+
         # Vue agrégée
         for projet in projets_qs:
             if projet.budget_alloue:
@@ -296,7 +305,6 @@ def bento_card_budget(request: HttpRequest, projet_id: str = None) -> HttpRespon
                 projets_avec_budget += 1
         
         # Calcul rapide dépenses
-        from baay.services import calculer_kpis_financiers_par_projet
         kpis_par_projet = calculer_kpis_financiers_par_projet(
             list(projets_qs.values_list('id', flat=True))
         )
