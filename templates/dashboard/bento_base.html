@@ -25,7 +25,7 @@
                 name="ferme_id"
                 class="form-select form-select-sm"
                 style="min-width: 200px;"
-                hx-post="{% url 'set_ferme_active' '__ferme_id__' %}"
+                hx-post="{% url 'dashboard:set_ferme_active' '__ferme_id__' %}"
                 hx-trigger="change"
                 hx-target="#ferme-status"
                 hx-swap="innerHTML"
@@ -45,7 +45,7 @@
 
 <!-- Widget Alertes Prix Marchés (pleine largeur, HTMX) -->
 <div id="widget-alertes-prix"
-     hx-get="{% url 'bento_card_alertes_prix' %}"
+     hx-get="{% url 'dashboard:bento_card_alertes_prix' %}"
      hx-trigger="load"
      hx-swap="outerHTML">
 </div>
@@ -55,7 +55,7 @@
     
     <!-- Carte Météo -->
     <div class="bento-card bento-card--meteo" 
-         hx-get="{% url 'bento_card_meteo' %}"
+         hx-get="{% url 'dashboard:bento_card_meteo' %}"
          hx-trigger="load, every 30m"
          hx-swap="innerHTML">
         <div class="bento-skel">
@@ -73,7 +73,7 @@
     
     <!-- Carte Projets -->
     <div class="bento-card bento-card--projets"
-         hx-get="{% url 'bento_card_projets' %}"
+         hx-get="{% url 'dashboard:bento_card_projets' %}"
          hx-trigger="load, ferme-changed from:body"
          hx-swap="innerHTML">
         <div class="bento-skel">
@@ -92,7 +92,7 @@
     
     <!-- Carte Budget -->
     <div class="bento-card bento-card--budget"
-         hx-get="{% url 'bento_card_budget' %}"
+         hx-get="{% url 'dashboard:bento_card_budget' %}"
          hx-trigger="load, ferme-changed from:body"
          hx-swap="innerHTML">
         <div class="bento-skel">
@@ -110,7 +110,7 @@
     
     <!-- Carte Alertes IA -->
     <div class="bento-card bento-card--alertes"
-         hx-get="{% url 'bento_card_alertes_ia' %}"
+         hx-get="{% url 'dashboard:bento_card_alertes_ia' %}"
          hx-trigger="load, ferme-changed from:body"
          hx-swap="innerHTML">
         <div class="bento-skel">
@@ -129,7 +129,7 @@
     
     <!-- Carte Tâches -->
     <div class="bento-card bento-card--taches"
-         hx-get="{% url 'bento_card_taches' %}"
+         hx-get="{% url 'dashboard:bento_card_taches' %}"
          hx-trigger="load, ferme-changed from:body"
          hx-swap="innerHTML">
         <div class="bento-skel">
@@ -148,7 +148,7 @@
     
     <!-- Carte Prédictions -->
     <div class="bento-card bento-card--predictions"
-         hx-get="{% url 'bento_card_predictions' %}"
+         hx-get="{% url 'dashboard:bento_card_predictions' %}"
          hx-trigger="load, ferme-changed from:body"
          hx-swap="innerHTML">
         <div class="bento-skel">
@@ -166,7 +166,7 @@
 
     <!-- Carte Précision IA -->
     <div class="bento-card bento-card--precision"
-         hx-get="{% url 'bento_card_precision_ia' %}"
+         hx-get="{% url 'dashboard:bento_card_precision_ia' %}"
          hx-trigger="load, ferme-changed from:body"
          hx-swap="innerHTML">
         <div class="bento-skel">

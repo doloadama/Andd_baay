@@ -54,7 +54,7 @@
                 </small>
                 
                 <button class="btn btn-sm btn-link p-0"
-                        hx-get="{% url 'bento_projet_detail_card' p.projet.id %}"
+                        hx-get="{% url 'dashboard:bento_projet_detail_card' p.projet.id %}"
                         hx-target=".bento-card--budget"
                         hx-swap="innerHTML"
                         style="font-size: 0.75rem;">

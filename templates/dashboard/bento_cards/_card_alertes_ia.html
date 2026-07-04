@@ -29,7 +29,7 @@
                     </small>
                 </div>
                 <button class="btn btn-sm btn-link p-0 ms-2"
-                        hx-post="{% url 'marquer_recommandation_vue' reco.id %}"
+                        hx-post="{% url 'dashboard:marquer_recommandation_vue' reco.id %}"
                         hx-target=".bento-card--alertes"
                         hx-swap="innerHTML"
                         title="Marquer comme vue">

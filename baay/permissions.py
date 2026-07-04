@@ -1,4 +1,4 @@
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
 from .models import (
@@ -148,12 +148,7 @@ def fermes_accessibles_qs(profile):
 def projets_accessibles_qs(profile):
     if profile is None:
         return Projet.objects.none()
-    coop_ids = _coop_ids_acces_fermes(profile)
-    return Projet.objects.filter(
-        Q(ferme__proprietaire=profile)
-        | Q(ferme__membres__utilisateur=profile)
-        | Q(ferme__cooperative_id__in=coop_ids)
-    ).distinct()
+    return Projet.objects.filter(ferme__in=fermes_accessibles_qs(profile)).distinct()
 
 
 def cooperatives_accessibles_qs(profile):
@@ -289,13 +284,11 @@ def projets_avec_vue_depenses_qs(profile):
     """Projets pour lesquels l'utilisateur peut consulter les investissements."""
     if profile is None:
         return Projet.objects.none()
-    from django.db.models import Exists, OuterRef
-    from .models import MembreFerme
 
     ferme_ids_prop = Ferme.objects.filter(proprietaire=profile).values_list(
         "pk", flat=True
     )
-    mem_ok = MembreFerme.objects.filter(
+    mem_ok = _membres_actifs_qs().filter(
         ferme_id=OuterRef("pk"),
         utilisateur=profile,
         role=ROLE_MANAGER,
@@ -318,7 +311,7 @@ def projets_modifiables_depenses_qs(profile):
     ferme_ids_prop = Ferme.objects.filter(proprietaire=profile).values_list(
         "pk", flat=True
     )
-    ferme_ids_mgr = MembreFerme.objects.filter(
+    ferme_ids_mgr = _membres_actifs_qs().filter(
         utilisateur=profile, role=ROLE_MANAGER
     ).values_list("ferme_id", flat=True)
     return (

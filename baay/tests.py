@@ -1,8 +1,9 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.contrib.auth.models import User
 from django.core import mail
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -20,8 +21,10 @@ from baay.models import (
     Tache,
 )
 from baay.permissions import (
+    fermes_accessibles_qs,
     peut_creer_projet,
     peut_supprimer_projet,
+    projets_accessibles_qs,
     role_dans_ferme,
     roles_assignables_par,
 )
@@ -519,6 +522,58 @@ class PermissionsRoleTests(TestCase):
         self.client.login(username='tech_p', password='pass12345')
         resp = self.client.get(reverse('detail_projet', args=[self.projet.id]))
         self.assertEqual(resp.status_code, 200)
+
+    def test_membre_expire_ne_voit_plus_les_projets(self):
+        MembreFerme.objects.filter(
+            ferme=self.ferme,
+            utilisateur=self.manager.profile,
+        ).update(date_expiration=timezone.now() - timedelta(days=1))
+
+        self.assertIsNone(role_dans_ferme(self.manager.profile, self.ferme))
+        self.assertFalse(
+            fermes_accessibles_qs(self.manager.profile).filter(pk=self.ferme.pk).exists()
+        )
+        self.assertFalse(
+            projets_accessibles_qs(self.manager.profile).filter(pk=self.projet.pk).exists()
+        )
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_api_dashboard_projets_exclut_membre_expire(self):
+        MembreFerme.objects.filter(
+            ferme=self.ferme,
+            utilisateur=self.manager.profile,
+        ).update(date_expiration=timezone.now() - timedelta(days=1))
+
+        self.client.login(username='mgr_p', password='pass12345')
+        resp = self.client.get(reverse('dashboard_projets_api'))
+
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data['total'], 0)
+        self.assertEqual(data['projets'], [])
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_bento_budget_cache_les_montants_sans_permission_finance(self):
+        self.projet.budget_alloue = Decimal('987654.00')
+        self.projet.save(update_fields=['budget_alloue'])
+
+        self.client.login(username='tech_p', password='pass12345')
+        resp = self.client.get('/dashboard/bento/budget/')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Données financières non disponibles')
+        self.assertNotContains(resp, '987654')
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_bento_detail_projet_budget_ne_crashe_pas(self):
+        self.projet.budget_alloue = Decimal('123456.00')
+        self.projet.save(update_fields=['budget_alloue'])
+
+        self.client.login(username='owner_p', password='pass12345')
+        resp = self.client.get(f'/dashboard/bento/projet/{self.projet.id}/detail/')
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Budget: Projet Test')
 
     def test_ouvrier_ne_peut_pas_modifier_projet(self):
         self.client.login(username='ouv_p', password='pass12345')
