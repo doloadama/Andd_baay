@@ -17,6 +17,7 @@ from baay.models import (
     Investissement,
     MouvementStock,
     Profile,
+    Projet,
     StockIntrant,
     StockRecolte,
 )
@@ -109,6 +110,9 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
     :param utilisateur: Profile auteur de l'opération (optionnel).
     :return: liste des StockRecolte créés ou mis à jour.
     """
+    # Verrouille le projet parent : quand le stock n'existe pas encore, il n'y a
+    # aucune ligne StockRecolte à verrouiller pour sérialiser deux clôtures simultanées.
+    projet = Projet.objects.select_for_update().select_related("ferme").get(pk=projet.pk)
     ferme = projet.ferme
     resultats: list[StockRecolte] = []
 
@@ -118,16 +122,22 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
             continue
 
         date_recolte = pp.date_recolte_effective or timezone.localdate()
-        stock, cree = StockRecolte.objects.get_or_create(
-            ferme=ferme,
-            projet=projet,
-            produit=pp.produit,
-            defaults={
-                "quantite": Decimal("0.00"),
-                "unite": StockRecolte.UNITE_KG,
-                "date_recolte": date_recolte,
-            },
+        stock = (
+            StockRecolte.objects.select_for_update()
+            .filter(ferme=ferme, projet=projet, produit=pp.produit)
+            .order_by("date_creation", "id")
+            .first()
         )
+        cree = stock is None
+        if cree:
+            stock = StockRecolte.objects.create(
+                ferme=ferme,
+                projet=projet,
+                produit=pp.produit,
+                quantite=Decimal("0.00"),
+                unite=StockRecolte.UNITE_KG,
+                date_recolte=date_recolte,
+            )
 
         delta = Decimal(rendement) - stock.quantite
         if delta == 0 and not cree:
