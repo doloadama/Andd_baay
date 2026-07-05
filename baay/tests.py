@@ -15,8 +15,11 @@ from baay.models import (
     Pays,
     ProduitAgricole,
     Projet,
+    ProjetProduit,
+    MouvementStock,
     Message,
     ParticipationConversation,
+    StockRecolte,
     Tache,
 )
 from baay.permissions import (
@@ -25,6 +28,7 @@ from baay.permissions import (
     role_dans_ferme,
     roles_assignables_par,
 )
+from baay.services.inventory_service import synchroniser_recoltes_projet
 
 
 def _create_user(username, email='', password='pass12345'):
@@ -783,6 +787,8 @@ class InventaireTests(TestCase):
     def setUp(self):
         self.owner = _create_user('owner_inv', 'owner_inv@x.test')
         self.ferme = Ferme.objects.create(nom='Ferme Inv', proprietaire=self.owner.profile)
+        self.pays = Pays.objects.create(nom='Sénégal', code_iso='SNI')
+        self.localite = Localite.objects.create(nom='Thiès', pays=self.pays)
         self.produit = ProduitAgricole.objects.create(nom='Maïs')
 
     def test_stock_intrant_creation(self):
@@ -869,6 +875,44 @@ class InventaireTests(TestCase):
         stock.refresh_from_db()
         self.assertEqual(stock.quantite, Decimal('40.00'))
         self.assertEqual(MouvementStock.objects.filter(stock_intrant=stock).count(), 1)
+
+    def test_synchroniser_recoltes_projet_reutilise_le_stock_projet(self):
+        projet = Projet.objects.create(
+            nom='Récolte Inv',
+            ferme=self.ferme,
+            utilisateur=self.owner.profile,
+            localite=self.localite,
+            superficie=Decimal('1.00'),
+            date_lancement=timezone.now().date(),
+            statut='fini',
+        )
+        pp = ProjetProduit.objects.create(
+            projet=projet,
+            produit=self.produit,
+            rendement_final=Decimal('1200.00'),
+            date_recolte_effective=timezone.now().date(),
+        )
+
+        synchroniser_recoltes_projet(projet, utilisateur=self.owner.profile)
+        synchroniser_recoltes_projet(projet, utilisateur=self.owner.profile)
+
+        stocks = StockRecolte.objects.filter(
+            ferme=self.ferme,
+            projet=projet,
+            produit=self.produit,
+        )
+        self.assertEqual(stocks.count(), 1)
+        self.assertEqual(stocks.get().quantite, Decimal('1200.00'))
+        self.assertEqual(MouvementStock.objects.filter(stock_recolte=stocks.get()).count(), 1)
+
+        pp.rendement_final = Decimal('1500.00')
+        pp.save(update_fields=['rendement_final'])
+        synchroniser_recoltes_projet(projet, utilisateur=self.owner.profile)
+
+        self.assertEqual(stocks.count(), 1)
+        stocks.get().refresh_from_db()
+        self.assertEqual(stocks.get().quantite, Decimal('1500.00'))
+        self.assertEqual(MouvementStock.objects.filter(stock_recolte=stocks.get()).count(), 2)
 
     def test_url_inventaire_existe(self):
         url = reverse('liste_inventaire', args=[self.ferme.id])
