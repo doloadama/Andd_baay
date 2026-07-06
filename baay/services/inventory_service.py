@@ -100,10 +100,11 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
     Alimente l'inventaire de récoltes à partir des rendements finaux saisis
     lorsqu'un projet est terminé.
 
-    Pour chaque produit du projet ayant un ``rendement_final`` > 0, crée (ou met
-    à jour) un StockRecolte rattaché à la ferme + projet + produit. La fonction
-    est idempotente : re-saisir un rendement ajuste la quantité et enregistre
-    l'écart comme MouvementStock, sans créer de doublon.
+    Pour chaque produit du projet, crée (ou met à jour) un StockRecolte rattaché
+    à la ferme + projet + produit. La fonction est idempotente : re-saisir un
+    rendement ajuste la quantité et enregistre l'écart comme MouvementStock,
+    sans créer de doublon. Vider un rendement déjà synchronisé remet le stock
+    projet à zéro afin d'éviter les récoltes fantômes dans l'inventaire.
 
     :param projet: instance Projet terminé.
     :param utilisateur: Profile auteur de l'opération (optionnel).
@@ -113,33 +114,43 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
     resultats: list[StockRecolte] = []
 
     for pp in projet.projet_produits.select_related("produit").all():
-        rendement = pp.rendement_final
-        if rendement is None or rendement <= 0:
-            continue
-
+        rendement = Decimal(pp.rendement_final or 0)
+        rendement = rendement if rendement > 0 else Decimal("0.00")
         date_recolte = pp.date_recolte_effective or timezone.localdate()
-        stock, cree = StockRecolte.objects.get_or_create(
-            ferme=ferme,
-            projet=projet,
-            produit=pp.produit,
-            defaults={
-                "quantite": Decimal("0.00"),
-                "unite": StockRecolte.UNITE_KG,
-                "date_recolte": date_recolte,
-            },
-        )
 
-        delta = Decimal(rendement) - stock.quantite
+        stock = (
+            StockRecolte.objects.select_for_update()
+            .filter(ferme=ferme, projet=projet, produit=pp.produit)
+            .first()
+        )
+        if stock is None:
+            if rendement == 0:
+                continue
+            stock = StockRecolte.objects.create(
+                ferme=ferme,
+                projet=projet,
+                produit=pp.produit,
+                quantite=Decimal("0.00"),
+                unite=StockRecolte.UNITE_KG,
+                date_recolte=date_recolte,
+            )
+            cree = True
+        else:
+            cree = False
+
+        delta = rendement - stock.quantite
         if delta == 0 and not cree:
-            if stock.date_recolte != date_recolte:
+            if stock.date_recolte != date_recolte or stock.unite != StockRecolte.UNITE_KG:
                 stock.date_recolte = date_recolte
-                stock.save(update_fields=["date_recolte", "date_modification"])
+                stock.unite = StockRecolte.UNITE_KG
+                stock.save(update_fields=["unite", "date_recolte", "date_modification"])
             resultats.append(stock)
             continue
 
-        stock.quantite = Decimal(rendement)
+        stock.quantite = rendement
+        stock.unite = StockRecolte.UNITE_KG
         stock.date_recolte = date_recolte
-        stock.save(update_fields=["quantite", "date_recolte", "date_modification"])
+        stock.save(update_fields=["quantite", "unite", "date_recolte", "date_modification"])
 
         if delta != 0:
             MouvementStock.objects.create(
