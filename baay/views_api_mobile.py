@@ -38,6 +38,7 @@ from .serializers_mobile import (
     TacheStatutSerializer,
 )
 from .core_services import update_prediction_for_projet_produit
+from .services.inventory_service import synchroniser_recoltes_projet
 
 
 # ── helpers ────────────────────────────────────────────────────────────────
@@ -323,9 +324,12 @@ def projet_statut_view(request, projet_id):
             {"statut": f"Valeur invalide. Choix : {choix_valides}"},
             status=status.HTTP_400_BAD_REQUEST,
         )
-    projet.statut = nouveau
     try:
-        projet.save(update_fields=["statut"])
+        with transaction.atomic():
+            projet.statut = nouveau
+            projet.save(update_fields=["statut"])
+            if nouveau in Projet.statuts_fin_activite():
+                synchroniser_recoltes_projet(projet, utilisateur=_profile(request))
     except Exception as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
     return Response({"statut": projet.statut})
@@ -398,7 +402,10 @@ class ProjetProduitDetailView(generics.RetrieveUpdateDestroyAPIView):
 
     def get_object(self):
         return get_object_or_404(
-            ProjetProduit.objects.select_related("produit").prefetch_related("produit__photos", "prevision"),
+            ProjetProduit.objects.select_related("produit", "projet__ferme").prefetch_related(
+                "produit__photos",
+                "prevision",
+            ),
             id=self.kwargs["pp_id"],
             projet__utilisateur=_profile(self.request),
         )
@@ -407,8 +414,16 @@ class ProjetProduitDetailView(generics.RetrieveUpdateDestroyAPIView):
         pp = self.get_object()
         serializer = ProjetProduitSerializer(pp, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        with transaction.atomic():
-            pp = serializer.save()
+        try:
+            with transaction.atomic():
+                pp = serializer.save()
+                if (
+                    {"rendement_final", "date_recolte_effective"} & set(request.data.keys())
+                    and pp.projet.statut in Projet.statuts_fin_activite()
+                ):
+                    synchroniser_recoltes_projet(pp.projet, utilisateur=_profile(request))
+        except Exception as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         # Recalcule la prédiction si les données de semis/surface changent
         recalc_fields = {"superficie_allouee", "date_semis", "etat_vegetatif", "rendement_final"}
         if recalc_fields & set(request.data.keys()):

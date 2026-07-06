@@ -24,7 +24,7 @@ from django.utils import timezone
 from django.utils.http import urlsafe_base64_encode, urlsafe_base64_decode
 from django.utils.encoding import force_bytes
 from django.contrib.auth.tokens import default_token_generator
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import (
     Q,
     Sum,
@@ -83,6 +83,7 @@ from baay.models import (
     Projet,
     ProduitAgricole,
     PhotoProduitAgricole,
+    PrevisionFeatures,
     PrevisionRecolte,
     ProjetProduit,
     Localite,
@@ -140,6 +141,7 @@ from baay.services import (
     transition_demande_acces,
     update_prediction_for_projet_produit,
 )
+from baay.services.inventory_service import synchroniser_recoltes_projet
 
 
 def _campagne_nom_unique(projet, base_nom):
@@ -906,61 +908,69 @@ def modifier_projet(request, projet_id):
             plant_details_form = PlantDetailsForm(projet=projet)
             rendement_form = RendementFinalForm(request.POST, projet=projet)
             if rendement_form.is_valid():
-                from baay.models import PrevisionFeatures
-                for pp in projet.projet_produits.all():
-                    rendement_key = f"rendement_{pp.id}"
-                    date_key = f"date_recolte_{pp.id}"
-                    rendement_saisi = rendement_form.cleaned_data.get(rendement_key)
-                    if rendement_key in rendement_form.cleaned_data:
-                        pp.rendement_final = rendement_saisi
-                    if date_key in rendement_form.cleaned_data:
-                        pp.date_recolte_effective = rendement_form.cleaned_data[date_key]
-                    # ── Capture ML du rendement réel ──────────────────────────
-                    # Pour qu'un rendement saisi devienne un label d'entraînement,
-                    # il faut qu'un vecteur de features existe (le signal
-                    # valider_label_ml_a_cloture remplit rendement_reel dessus).
-                    # Si aucune prévision n'a été générée pendant la saison, on la
-                    # crée maintenant : les features PRÉ-CAMPAGNE (sol, pluie, culture,
-                    # mois de semis) sont invariantes, donc capturables a posteriori
-                    # sans fuite. L'observation est RÉELLE (synthetique=False par défaut).
-                    if rendement_saisi is not None and not PrevisionFeatures.objects.filter(
-                        prevision__projet_produit=pp
-                    ).exists():
-                        try:
-                            update_prediction_for_projet_produit(pp)
-                        except Exception as exc:
-                            logger.warning(
-                                "Capture features ML impossible pour %s : %s", pp, exc
-                            )
-                    pp.save()   # déclenche le signal valider_label_ml_a_cloture
-
-                # Les rendements saisis alimentent l'inventaire de récoltes de
-                # la ferme (création/mise à jour idempotente du stock).
                 try:
-                    from baay.services.inventory_service import synchroniser_recoltes_projet
-                    synchroniser_recoltes_projet(
-                        projet, utilisateur=getattr(request.user, "profile", None)
-                    )
+                    with transaction.atomic():
+                        for pp in projet.projet_produits.all():
+                            rendement_key = f"rendement_{pp.id}"
+                            date_key = f"date_recolte_{pp.id}"
+                            rendement_saisi = rendement_form.cleaned_data.get(rendement_key)
+                            if rendement_key in rendement_form.cleaned_data:
+                                pp.rendement_final = rendement_saisi
+                            if date_key in rendement_form.cleaned_data:
+                                pp.date_recolte_effective = rendement_form.cleaned_data[date_key]
+                            # ── Capture ML du rendement réel ──────────────────────────
+                            # Pour qu'un rendement saisi devienne un label d'entraînement,
+                            # il faut qu'un vecteur de features existe (le signal
+                            # valider_label_ml_a_cloture remplit rendement_reel dessus).
+                            # Si aucune prévision n'a été générée pendant la saison, on la
+                            # crée maintenant : les features PRÉ-CAMPAGNE (sol, pluie, culture,
+                            # mois de semis) sont invariantes, donc capturables a posteriori
+                            # sans fuite. L'observation est RÉELLE (synthetique=False par défaut).
+                            if rendement_saisi is not None and not PrevisionFeatures.objects.filter(
+                                prevision__projet_produit=pp
+                            ).exists():
+                                try:
+                                    update_prediction_for_projet_produit(pp)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Capture features ML impossible pour %s : %s", pp, exc
+                                    )
+                            pp.save()   # déclenche le signal valider_label_ml_a_cloture
+
+                        # Les rendements saisis alimentent l'inventaire de récoltes de
+                        # la ferme (création/mise à jour idempotente du stock).
+                        synchroniser_recoltes_projet(
+                            projet, utilisateur=getattr(request.user, "profile", None)
+                        )
+
+                        projet_est_passe_fini = projet.statut != "fini"
+                        if projet_est_passe_fini:
+                            projet.statut = "fini"
+                            projet.save(update_fields=["statut"])
                 except Exception as exc:
-                    logger.warning(
-                        "Synchronisation des récoltes vers l'inventaire impossible pour %s : %s",
+                    logger.exception(
+                        "Enregistrement des rendements finaux impossible pour %s : %s",
                         projet, exc,
                     )
-
-                if projet.statut != "fini":
-                    projet.statut = "fini"
-                    projet.save(update_fields=["statut"])
-                    messages.success(
-                        request,
-                        "Les rendements finaux ont été enregistrés ; le projet est passé au statut « Fini ». "
-                        "La clôture comptable (blocage des écritures) se fait ensuite via les outils Finance.",
+                    rendement_form.add_error(
+                        None,
+                        "Les rendements n'ont pas été enregistrés car l'inventaire "
+                        "des récoltes n'a pas pu être synchronisé. Veuillez réessayer.",
                     )
                 else:
-                    messages.success(
-                        request,
-                        "Les rendements finaux ont été mis à jour.",
-                    )
-                return redirect("detail_projet", projet_id=projet.id)
+                    if projet_est_passe_fini:
+                        messages.success(
+                            request,
+                            "Les rendements finaux ont été enregistrés ; le projet est passé au statut « Fini ». "
+                            "La clôture comptable (blocage des écritures) se fait ensuite via les outils Finance.",
+                        )
+                    else:
+                        messages.success(
+                            request,
+                            "Les rendements finaux ont été mis à jour.",
+                        )
+                    return redirect("detail_projet", projet_id=projet.id)
+
         else:
             projet_form = ProjetForm(request.POST, instance=projet, user=request.user, for_edit=True)
 

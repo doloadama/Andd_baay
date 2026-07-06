@@ -2761,6 +2761,13 @@ class StockRecolte(models.Model):
         ordering = ['-date_recolte', '-date_creation']
         verbose_name = "Stock de récolte"
         verbose_name_plural = "Stocks de récoltes"
+        constraints = [
+            models.UniqueConstraint(
+                fields=['ferme', 'projet', 'produit'],
+                condition=Q(projet__isnull=False),
+                name='uniq_stock_recolte_projet_produit',
+            ),
+        ]
 
     def __str__(self):
         return f"{self.produit.nom} ({self.quantite} {self.get_unite_display()}) — {self.get_qualite_display()}"
