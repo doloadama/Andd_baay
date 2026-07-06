@@ -29,7 +29,7 @@
       <div class="pd-toolbar__actions">
         {% if projet.statut != 'fini' and projet.statut != 'cloture' %}
         <a href="{% url 'modifier_projet' projet.id %}?finish=1" class="pd-btn pd-btn--success">
-          <i class="fas fa-check-circle" aria-hidden="true"></i> Terminer
+          <i class="fas fa-check-circle" aria-hidden="true"></i> Terminer & récolter
         </a>
         {% endif %}
         <a href="{% url 'modifier_projet' projet.id %}" class="pd-btn pd-btn--ghost">
