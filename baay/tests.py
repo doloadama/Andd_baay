@@ -1,8 +1,9 @@
+import json
 from decimal import Decimal
 
 from django.contrib.auth.models import User
 from django.core import mail
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -12,11 +13,14 @@ from baay.models import (
     Ferme,
     Localite,
     MembreFerme,
+    MouvementStock,
     Pays,
     ProduitAgricole,
     Projet,
+    ProjetProduit,
     Message,
     ParticipationConversation,
+    StockRecolte,
     Tache,
 )
 from baay.permissions import (
@@ -25,6 +29,7 @@ from baay.permissions import (
     role_dans_ferme,
     roles_assignables_par,
 )
+from baay.services.inventory_service import ajuster_stock_recolte, synchroniser_recoltes_projet
 
 
 def _create_user(username, email='', password='pass12345'):
@@ -783,7 +788,28 @@ class InventaireTests(TestCase):
     def setUp(self):
         self.owner = _create_user('owner_inv', 'owner_inv@x.test')
         self.ferme = Ferme.objects.create(nom='Ferme Inv', proprietaire=self.owner.profile)
+        self.pays = Pays.objects.create(nom='Sénégal', code_iso='SN')
+        self.localite = Localite.objects.create(nom='Thiès', pays=self.pays)
         self.produit = ProduitAgricole.objects.create(nom='Maïs')
+
+    def _creer_projet_produit(self, *, rendement=None, statut='en_cours'):
+        projet = Projet.objects.create(
+            nom='Projet Récolte',
+            ferme=self.ferme,
+            utilisateur=self.owner.profile,
+            localite=self.localite,
+            superficie=Decimal('1.00'),
+            date_lancement=timezone.localdate(),
+            statut=statut,
+        )
+        pp = ProjetProduit.objects.create(
+            projet=projet,
+            produit=self.produit,
+            superficie_allouee=Decimal('1.00'),
+            rendement_final=rendement,
+            date_recolte_effective=timezone.localdate() if rendement is not None else None,
+        )
+        return projet, pp
 
     def test_stock_intrant_creation(self):
         from baay.models import StockIntrant
@@ -855,6 +881,58 @@ class InventaireTests(TestCase):
         )
         total = volume_total_recoltes(self.ferme)
         self.assertEqual(total, Decimal('2000.00'))
+
+    def test_synchroniser_recoltes_preserve_sorties_sur_correction_rendement(self):
+        projet, pp = self._creer_projet_produit(rendement=Decimal('100.00'))
+
+        synchroniser_recoltes_projet(projet, utilisateur=self.owner.profile)
+        stock = StockRecolte.objects.get(ferme=self.ferme, projet=projet, produit=self.produit)
+        ajuster_stock_recolte(str(stock.id), Decimal('-30.00'), 'Vente', self.owner.profile)
+
+        pp.rendement_final = Decimal('110.00')
+        pp.save(update_fields=['rendement_final'])
+        synchroniser_recoltes_projet(projet, utilisateur=self.owner.profile)
+
+        stock.refresh_from_db()
+        self.assertEqual(stock.quantite, Decimal('80.00'))
+        self.assertEqual(
+            MouvementStock.objects.filter(
+                stock_recolte=stock,
+                raison__startswith='Récolte du projet',
+                type=MouvementStock.TYPE_ENTREE,
+            ).count(),
+            2,
+        )
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_mobile_statut_fini_synchronise_recoltes(self):
+        projet, _pp = self._creer_projet_produit(rendement=Decimal('75.00'))
+        self.client.force_login(self.owner)
+
+        response = self.client.patch(
+            reverse('mobile_projet_statut', args=[projet.id]),
+            data=json.dumps({'statut': 'fini'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        stock = StockRecolte.objects.get(ferme=self.ferme, projet=projet, produit=self.produit)
+        self.assertEqual(stock.quantite, Decimal('75.00'))
+
+    @override_settings(SECURE_SSL_REDIRECT=False)
+    def test_mobile_rendement_sur_projet_fini_synchronise_recoltes(self):
+        projet, pp = self._creer_projet_produit(statut='fini')
+        self.client.force_login(self.owner)
+
+        response = self.client.patch(
+            reverse('mobile_pp_detail', args=[pp.id]),
+            data=json.dumps({'rendement_final': '95.00'}),
+            content_type='application/json',
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        stock = StockRecolte.objects.get(ferme=self.ferme, projet=projet, produit=self.produit)
+        self.assertEqual(stock.quantite, Decimal('95.00'))
 
     def test_ajuster_stock_intrant(self):
         from baay.models import StockIntrant, MouvementStock
