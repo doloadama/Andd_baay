@@ -7,9 +7,10 @@ avec les investissements de type 'intrant'.
 
 from decimal import Decimal
 from typing import Optional
+import unicodedata
 
 from django.db import transaction
-from django.db.models import Sum, F, DecimalField
+from django.db.models import Case, DecimalField, F, Sum, Value, When
 from django.utils import timezone
 
 from baay.models import (
@@ -22,11 +23,41 @@ from baay.models import (
 )
 
 
+RECOLTE_PROJET_RAISON_PREFIX = "Récolte du projet"
+
+
 def _normaliser_nom(nom: str) -> str:
     """Normalise un nom d'intrant pour le matching fuzzy."""
-    import unicodedata
     nettoye = unicodedata.normalize('NFKD', nom).encode('ASCII', 'ignore').decode('ASCII')
     return nettoye.lower().strip()
+
+
+def _raison_recolte_projet(projet) -> str:
+    return f"{RECOLTE_PROJET_RAISON_PREFIX} « {projet.nom} »"
+
+
+def _quantite_recolte_synchronisee(stock: StockRecolte) -> Decimal:
+    """
+    Quantité de récolte portée par la synchronisation du projet.
+
+    ``stock.quantite`` est un stock vivant : les sorties/entrées manuelles le
+    modifient. Lors d'une correction de rendement, on compare donc au total des
+    mouvements de synchronisation précédents, pas au stock courant.
+    """
+    total = MouvementStock.objects.filter(
+        stock_recolte=stock,
+        raison__startswith=RECOLTE_PROJET_RAISON_PREFIX,
+    ).aggregate(
+        total=Sum(
+            Case(
+                When(type=MouvementStock.TYPE_ENTREE, then=F("quantite")),
+                When(type=MouvementStock.TYPE_SORTIE, then=-F("quantite")),
+                default=Value(Decimal("0.00")),
+                output_field=DecimalField(max_digits=12, decimal_places=2),
+            )
+        )
+    )["total"]
+    return total if total is not None else stock.quantite
 
 
 @transaction.atomic
@@ -128,8 +159,14 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
                 "date_recolte": date_recolte,
             },
         )
+        if not cree:
+            stock = StockRecolte.objects.select_for_update().get(pk=stock.pk)
 
-        delta = Decimal(rendement) - stock.quantite
+        rendement_decimal = Decimal(rendement)
+        quantite_deja_synchronisee = (
+            Decimal("0.00") if cree else _quantite_recolte_synchronisee(stock)
+        )
+        delta = rendement_decimal - quantite_deja_synchronisee
         if delta == 0 and not cree:
             if stock.date_recolte != date_recolte:
                 stock.date_recolte = date_recolte
@@ -137,7 +174,7 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
             resultats.append(stock)
             continue
 
-        stock.quantite = Decimal(rendement)
+        stock.quantite = max(Decimal("0.00"), stock.quantite + delta)
         stock.date_recolte = date_recolte
         stock.save(update_fields=["quantite", "date_recolte", "date_modification"])
 
@@ -147,7 +184,7 @@ def synchroniser_recoltes_projet(projet, utilisateur: Optional[Profile] = None) 
                 type=MouvementStock.TYPE_ENTREE if delta > 0 else MouvementStock.TYPE_SORTIE,
                 stock_recolte=stock,
                 quantite=abs(delta),
-                raison=f"Récolte du projet « {projet.nom} »",
+                raison=_raison_recolte_projet(projet),
                 utilisateur=utilisateur,
             )
 
@@ -172,8 +209,6 @@ def volume_total_recoltes(ferme: Ferme) -> Decimal:
     """
     Retourne la somme totale des quantités de récoltes (en kg, conversion approximative).
     """
-    from django.db.models import Case, Value, When
-
     total = StockRecolte.objects.filter(ferme=ferme).aggregate(
         total=Sum(
             Case(
